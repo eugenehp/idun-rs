@@ -2,6 +2,7 @@
 name          = "idun"
 version       = "0.0.5"
 edition       = "2021"
+authors       = ["Eugene Hauptmann"]
 # webbluetooth requires it, so this crate does too.
 rust-version  = "1.94"
 description   = "Async Rust client, CLI, and TUI for streaming real-time EEG, IMU, and impedance data from IDUN Guardian earbuds over Bluetooth Low Energy"
@@ -9,8 +10,7 @@ keywords      = ["eeg", "imu", "guardian", "idun", "neuroscience"]
 categories    = ["hardware-support", "science", "command-line-utilities"]
 license       = "MIT"
 readme        = "README.md"
-homepage      = "https://github.com/eugenehp/idun"
-repository    = "https://github.com/eugenehp/idun"
+repository    = "https://github.com/eugenehp/idun-rs"
 documentation = "https://docs.rs/idun"
 include       = [
     "src/**/*.rs",
