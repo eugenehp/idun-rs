@@ -1,5 +1,31 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **TLS is rustls** (pure Rust) for the cloud WebSocket
+  (`wss://ws-api.idun.cloud`) and the `reqwest` client, instead of
+  `native-tls`, which on Linux links the system OpenSSL. rustls uses its
+  built-in Mozilla roots. Apps that build on rustls no longer pull in
+  native-tls through this crate.
+- **Breaking for `default-features = false`: the `webbluetooth` version is a
+  feature, `wb-006`** (on by default). Library-only builds add it:
+  `idun = { version = "…", default-features = false, features = ["wb-006"] }`.
+  Without any `wb-*` feature the build stops and says which to enable. With
+  several, the newest wins, as Cargo's features have to add up.
+- **`src/ble/`**: every `webbluetooth` call now goes through it, and
+  `guardian_client` names no `webbluetooth` type. `ble/mod.rs` states the
+  contract and picks the implementation; `ble/wb006.rs` is 0.0.6. A new
+  version is a `wb-*` feature, renamed dependencies, and one new file, with
+  the compiler checking it against the client.
+
+### Added
+
+- **`idun::webbluetooth`**: the crate this one is built against, re-exported.
+  Use it rather than a dependency of your own, so there is only ever one copy
+  and one BLE session.
+
 ## v0.0.4 — 2026-10-15
 
 ### Changed
@@ -30,9 +56,9 @@
 - **MSRV is now 1.94**, which webbluetooth requires.
 - **The MAC is read from the vendor device-ID characteristic (`…fccb`)**
   rather than from Serial Number String (`0x2A25`), which is on the Web
-  Bluetooth GATT blocklist as a tracking identifier and so is never readable. The trailing terminator character is
-  dropped and colons become dashes, so `DeviceInfo::mac_address` keeps its
-  `AA-BB-CC-DD-EE-FF` format.
+  Bluetooth GATT blocklist as a tracking identifier and so is never readable.
+  The trailing terminator character is dropped and colons become dashes, so
+  `DeviceInfo::mac_address` keeps its `AA-BB-CC-DD-EE-FF` format.
 
 ### Fixed
 

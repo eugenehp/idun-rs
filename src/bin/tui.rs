@@ -487,6 +487,10 @@ fn spawn_event_task(mut rx: mpsc::Receiver<GuardianEvent>, app: Arc<Mutex<App>>)
     });
 }
 
+/// What a key press asks for, decided while `App` is locked and carried out
+/// after the lock is released (several of these await).
+enum KeyAct { None, Quit, Scan, Connect(usize, GuardianDevice), StopRecording(Arc<GuardianHandle>), StartRecording(Arc<GuardianHandle>), Impedance(Arc<GuardianHandle>), Disconnect(Arc<GuardianHandle>) }
+
 struct ConnectOutcome { rx: mpsc::Receiver<GuardianEvent>, handle: GuardianHandle, device_idx: usize, name: String, id: String }
 
 fn start_connect(idx: usize, device: GuardianDevice, app: Arc<Mutex<App>>, cfg: GuardianClientConfig) -> oneshot::Receiver<Option<ConnectOutcome>> {
@@ -773,36 +777,59 @@ async fn main() -> Result<()> {
         if event::poll(tick)? {
             if let Event::Key(ke) = event::read()? {
                 if ke.modifiers.contains(KeyModifiers::CONTROL) && ke.code == KeyCode::Char('c') { break 'main; }
-                let mut s = app.lock().unwrap();
-                if s.show_picker {
-                    match ke.code {
-                        KeyCode::Esc => s.show_picker = false,
-                        KeyCode::Up => { if s.picker_cursor > 0 { s.picker_cursor -= 1; } }
-                        KeyCode::Down => { if !s.picker_entries.is_empty() && s.picker_cursor + 1 < s.picker_entries.len() { s.picker_cursor += 1; } }
-                        KeyCode::Char('s') => { if pending_scan.is_none() { s.picker_scanning = true; drop(s); pending_scan = Some(start_scan(scan_cfg.clone())); continue; } }
-                        KeyCode::Enter => { if !devices.is_empty() { let idx = s.picker_cursor.min(devices.len()-1); let dev = devices[idx].clone(); drop(s); if let Some(h) = handle.take() { h.disconnect().await.ok(); } pending_connect = Some(start_connect(idx, dev, Arc::clone(&app), scan_cfg.clone())); continue; } }
-                        _ => {}
+                // Decide under the lock, then act once it is released: the
+                // disconnect / recording calls await, and the event task needs
+                // this lock in the meantime.
+                let act = {
+                    let mut s = app.lock().unwrap();
+                    if s.show_picker {
+                        match ke.code {
+                            KeyCode::Esc => { s.show_picker = false; KeyAct::None }
+                            KeyCode::Up => { if s.picker_cursor > 0 { s.picker_cursor -= 1; } KeyAct::None }
+                            KeyCode::Down => { if !s.picker_entries.is_empty() && s.picker_cursor + 1 < s.picker_entries.len() { s.picker_cursor += 1; } KeyAct::None }
+                            KeyCode::Char('s') if pending_scan.is_none() => { s.picker_scanning = true; KeyAct::Scan }
+                            KeyCode::Enter if !devices.is_empty() => { let idx = s.picker_cursor.min(devices.len() - 1); KeyAct::Connect(idx, devices[idx].clone()) }
+                            _ => KeyAct::None,
+                        }
+                    } else {
+                        match ke.code {
+                            KeyCode::Char('q') | KeyCode::Esc => KeyAct::Quit,
+                            KeyCode::Tab => { s.show_picker = true; KeyAct::None }
+                            KeyCode::Char('1') => { s.view = ViewMode::Eeg; KeyAct::None }
+                            KeyCode::Char('2') => { s.view = ViewMode::Imu; KeyAct::None }
+                            KeyCode::Char('3') => { s.view = ViewMode::Impedance; KeyAct::None }
+                            KeyCode::Char('4') => { s.view = ViewMode::All; KeyAct::None }
+                            KeyCode::Char('+') | KeyCode::Char('=') => { s.scale_up(); KeyAct::None }
+                            KeyCode::Char('-') => { s.scale_down(); KeyAct::None }
+                            KeyCode::Char('a') => { s.auto_scale(); KeyAct::None }
+                            KeyCode::Char('v') => { s.smooth = !s.smooth; KeyAct::None }
+                            KeyCode::Char('c') => { s.clear(); KeyAct::None }
+                            KeyCode::Char('p') => { s.paused = true; handle.as_ref().map_or(KeyAct::None, |h| KeyAct::StopRecording(Arc::clone(h))) }
+                            KeyCode::Char('r') => { s.paused = false; handle.as_ref().map_or(KeyAct::None, |h| KeyAct::StartRecording(Arc::clone(h))) }
+                            KeyCode::Char('z') => { s.view = ViewMode::Impedance; handle.as_ref().map_or(KeyAct::None, |h| KeyAct::Impedance(Arc::clone(h))) }
+                            KeyCode::Char('s') if pending_scan.is_none() => { s.picker_scanning = true; KeyAct::Scan }
+                            KeyCode::Char('d') => handle.take().map_or(KeyAct::None, KeyAct::Disconnect),
+                            _ => KeyAct::None,
+                        }
                     }
-                    continue;
-                }
-                match ke.code {
-                    KeyCode::Char('q') | KeyCode::Esc => break 'main,
-                    KeyCode::Tab => s.show_picker = true,
-                    KeyCode::Char('1') => s.view = ViewMode::Eeg,
-                    KeyCode::Char('2') => s.view = ViewMode::Imu,
-                    KeyCode::Char('3') => s.view = ViewMode::Impedance,
-                    KeyCode::Char('4') => s.view = ViewMode::All,
-                    KeyCode::Char('+') | KeyCode::Char('=') => s.scale_up(),
-                    KeyCode::Char('-') => s.scale_down(),
-                    KeyCode::Char('a') => s.auto_scale(),
-                    KeyCode::Char('v') => s.smooth = !s.smooth,
-                    KeyCode::Char('c') => s.clear(),
-                    KeyCode::Char('p') => { s.paused = true; if let Some(ref h) = handle { let h = Arc::clone(h); drop(s); h.stop_recording().await.ok(); continue; } }
-                    KeyCode::Char('r') => { s.paused = false; if let Some(ref h) = handle { let h = Arc::clone(h); drop(s); h.start_recording().await.ok(); continue; } }
-                    KeyCode::Char('z') => { if let Some(ref h) = handle { let h = Arc::clone(h); s.view = ViewMode::Impedance; drop(s); h.stop_recording().await.ok(); h.start_impedance().await.ok(); continue; } else { s.view = ViewMode::Impedance; } }
-                    KeyCode::Char('s') => { if pending_scan.is_none() { s.picker_scanning = true; drop(s); pending_scan = Some(start_scan(scan_cfg.clone())); continue; } }
-                    KeyCode::Char('d') => { if let Some(h) = handle.take() { drop(s); h.disconnect().await.ok(); let mut s2 = app.lock().unwrap(); s2.mode = AppMode::Disconnected; s2.picker_connected_idx = None; continue; } }
-                    _ => {}
+                };
+                match act {
+                    KeyAct::None => {}
+                    KeyAct::Quit => break 'main,
+                    KeyAct::Scan => pending_scan = Some(start_scan(scan_cfg.clone())),
+                    KeyAct::Connect(idx, dev) => {
+                        if let Some(h) = handle.take() { h.disconnect().await.ok(); }
+                        pending_connect = Some(start_connect(idx, dev, Arc::clone(&app), scan_cfg.clone()));
+                    }
+                    KeyAct::StopRecording(h) => { h.stop_recording().await.ok(); }
+                    KeyAct::StartRecording(h) => { h.start_recording().await.ok(); }
+                    KeyAct::Impedance(h) => { h.stop_recording().await.ok(); h.start_impedance().await.ok(); }
+                    KeyAct::Disconnect(h) => {
+                        h.disconnect().await.ok();
+                        let mut s = app.lock().unwrap();
+                        s.mode = AppMode::Disconnected;
+                        s.picker_connected_idx = None;
+                    }
                 }
             }
         }

@@ -53,63 +53,37 @@
 //! # }
 //! ```
 
-use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Result};
 use log::{debug, info, warn};
 use tokio::sync::{mpsc, Mutex};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
-use webbluetooth::chooser::{Candidate, FirstMatch};
-use webbluetooth::stream::{BoxStream, StreamExt};
-use webbluetooth::uuid::BluetoothUuid;
-use webbluetooth::{
-    Bluetooth, BluetoothDevice, DeviceFilter, Grant, LeScanOptions, RemoteGattCharacteristic,
-    RemoteGattServer, RequestDeviceOptions,
-};
 
+use crate::ble::{self, Char, Filter, Link};
 use crate::protocol::*;
 use crate::types::*;
 
 // ── GATT helpers ──────────────────────────────────────────────────────────────
 
-// The adapter session is `Bluetooth::shared()`: one per process, cloned by
-// every caller. It has to be shared, because a `GuardianDevice` is only usable
-// through the session that found it and the TUI scans with one
-// `GuardianClient` and connects with another.
-//
-// The `Uuid` constants in `crate::protocol` are passed to webbluetooth as they
-// are, without conversion, through its `uuid` feature.
+// Everything Bluetooth goes through `crate::ble`, which is the one module that
+// names a `webbluetooth` version.
 
 /// Every service the client reaches: the vendor service, Device Information
 /// and Battery.
 const GUARDIAN_SERVICES: [Uuid; 3] = [GUARDIAN_SERVICE, DEVICE_INFO_SERVICE, BATTERY_SERVICE];
 
-/// What a device request asks for: Guardian earbuds by name, plus access to
-/// the services their characteristics live under.
+/// What a scan or device request matches: Guardian earbuds by name.
 ///
-/// The services are named even though the filter matches on the name, because
-/// a Web Bluetooth grant covers exactly the services a request lists and
-/// `get_primary_service` refuses everything else.
-fn request_options(name_prefix: &str) -> Result<RequestDeviceOptions> {
-    Ok(RequestDeviceOptions::new()
-        .filter(DeviceFilter::new().name_prefix(name_prefix))
-        .optional_services(GUARDIAN_SERVICES)?)
-}
-
-/// What a scan reports: advertisements from anything named like a Guardian.
-///
-/// A scan grants nothing, so there is no service to name here — only what
-/// should be reported.
-fn scan_options(name_prefix: &str) -> LeScanOptions {
-    LeScanOptions::new().filter(DeviceFilter::new().name_prefix(name_prefix))
-}
-
-/// What adopting a scanned device grants: the three Guardian services, and no
-/// manufacturer data.
-fn guardian_grant() -> Result<Grant> {
-    Ok(Grant::new().services(GUARDIAN_SERVICES)?)
+/// Every device is granted [`GUARDIAN_SERVICES`] even though the filter
+/// matches on the name, because a Web Bluetooth grant covers exactly the
+/// services it lists and the GATT lookups refuse everything else.
+fn guardian_filter(name_prefix: &str) -> Filter {
+    Filter {
+        service: None,
+        name_prefix: Some(name_prefix.to_owned()),
+    }
 }
 
 /// The MAC as the earbud reports it on [`DEVICE_ID_CHARACTERISTIC`]:
@@ -123,20 +97,19 @@ fn parse_device_id(bytes: &[u8]) -> String {
 }
 
 /// Pick one characteristic out of a device's discovered set.
-fn find_char(chars: &[RemoteGattCharacteristic], uuid: Uuid) -> Result<RemoteGattCharacteristic> {
-    let want = BluetoothUuid::from(uuid);
+fn find_char(chars: &[Char], uuid: Uuid) -> Result<Char> {
     chars
         .iter()
-        .find(|c| *c.uuid() == want)
+        .find(|c| c.uuid() == uuid)
         .cloned()
         .ok_or_else(|| anyhow!("Characteristic {uuid} not found"))
 }
 
 /// Read a characteristic as a UTF-8 string, logging rather than failing when
 /// it is missing or unreadable — device info is informational.
-async fn read_string(chars: &[RemoteGattCharacteristic], uuid: Uuid, what: &str) -> String {
+async fn read_string(chars: &[Char], uuid: Uuid, what: &str) -> String {
     let result = match find_char(chars, uuid) {
-        Ok(c) => c.read_value().await.map_err(anyhow::Error::from),
+        Ok(c) => c.read().await,
         Err(e) => Err(e),
     };
     match result {
@@ -150,18 +123,6 @@ async fn read_string(chars: &[RemoteGattCharacteristic], uuid: Uuid, what: &str)
             String::new()
         }
     }
-}
-
-/// Subscribe to a characteristic and tag each notification with its UUID.
-///
-/// Web Bluetooth subscribes per characteristic and yields bare values, so the
-/// UUID is attached here for the dispatch loop to route on.
-async fn subscribe_tagged(
-    characteristic: &RemoteGattCharacteristic,
-    uuid: Uuid,
-) -> Result<BoxStream<'static, (Uuid, Vec<u8>)>> {
-    let notifications = characteristic.start_notifications().await?;
-    Ok(notifications.map(move |value| (uuid, value)).boxed())
 }
 
 /// Decode one impedance notification into a reading — see
@@ -249,7 +210,7 @@ pub struct GuardianDevice {
     ///   exposes the hardware address
     /// • elsewhere — the Bluetooth address (`AA:BB:CC:DD:EE:FF`)
     pub id: String,
-    pub(crate) device: BluetoothDevice,
+    pub(crate) device: ble::Device,
 }
 
 // ── GuardianClientConfig ──────────────────────────────────────────────────────
@@ -306,49 +267,28 @@ impl GuardianClient {
     /// Every device returned has already been granted access to its services,
     /// so [`GuardianClient::connect_to`] does not have to scan again.
     pub async fn scan_all(&self) -> Result<Vec<GuardianDevice>> {
-        let bluetooth = Bluetooth::shared();
-
         // Waits for the adapter's first state report — what the old macOS
         // "wait for poweredOn" polling loop was doing by hand.
-        bluetooth
-            .availability()
-            .await
-            .context("Bluetooth is not usable")?;
+        ble::ready().await?;
 
         info!(
             "scan_all: scanning for {} s …",
             self.config.scan_timeout_secs
         );
-        let mut scan = bluetooth
-            .request_le_scan(scan_options(&self.config.name_prefix))
-            .await?;
-
-        // A scan reports advertisements, and an earbud advertises repeatedly;
-        // keyed by id, each one is kept once.
-        let mut seen: BTreeMap<String, Candidate> = BTreeMap::new();
         let window = Duration::from_secs(self.config.scan_timeout_secs);
-        let _ = tokio::time::timeout(window, async {
-            while let Some(candidate) = scan.next().await {
-                if !seen.contains_key(&candidate.id) {
-                    info!("scan_all: found {}  id={}", candidate.label(), candidate.id);
-                }
-                seen.insert(candidate.id.clone(), candidate);
-            }
+        let found: Vec<GuardianDevice> = ble::scan(
+            &[guardian_filter(&self.config.name_prefix)],
+            window,
+            &GUARDIAN_SERVICES,
+        )
+        .await?
+        .into_iter()
+        .map(|f| GuardianDevice {
+            name: f.name,
+            id: f.id,
+            device: f.device,
         })
-        .await;
-        scan.stop(); // stop the radio before connecting to anything
-
-        // A scan grants nothing, so each sighting is adopted into a device
-        // with the grant it will need once connected.
-        let grant = guardian_grant()?;
-        let mut found = vec![];
-        for (id, candidate) in seen {
-            let name = candidate.label().to_owned();
-            match bluetooth.adopt_candidate(&candidate, grant.clone()).await {
-                Ok(device) => found.push(GuardianDevice { name, id, device }),
-                Err(e) => warn!("scan_all: {name} ({id}) could not be adopted: {e}"),
-            }
-        }
+        .collect();
         info!("scan_all: {} device(s) found", found.len());
         Ok(found)
     }
@@ -367,11 +307,7 @@ impl GuardianClient {
 
     /// Scan for the first Guardian device, connect, and return the event channel.
     pub async fn connect(&self) -> Result<(mpsc::Receiver<GuardianEvent>, GuardianHandle)> {
-        let bluetooth = Bluetooth::shared();
-        bluetooth
-            .availability()
-            .await
-            .context("Bluetooth is not usable")?;
+        ble::ready().await?;
 
         info!(
             "Scanning for Guardian devices (timeout: {} s) …",
@@ -379,18 +315,21 @@ impl GuardianClient {
         );
         // `FirstMatch` returns as soon as something matching advertises, so
         // the timeout is a deadline rather than a fixed scan window.
-        let chooser = FirstMatch::with_timeout(Duration::from_secs(self.config.scan_timeout_secs));
-        let device = bluetooth
-            .request_device_with(request_options(&self.config.name_prefix)?, &chooser)
-            .await
-            .map_err(|e| {
-                anyhow!(
-                    "Timed out scanning for a Guardian device after {} s: {e}",
-                    self.config.scan_timeout_secs
-                )
-            })?;
+        let timeout = Duration::from_secs(self.config.scan_timeout_secs);
+        let device = ble::request_first(
+            &[guardian_filter(&self.config.name_prefix)],
+            &GUARDIAN_SERVICES,
+            timeout,
+        )
+        .await
+        .map_err(|e| {
+            anyhow!(
+                "Timed out scanning for a Guardian device after {} s: {e}",
+                self.config.scan_timeout_secs
+            )
+        })?;
 
-        let device_name = device.name().unwrap_or_else(|| device.id().to_owned());
+        let device_name = device.name().unwrap_or_else(|| device.id());
         info!("Found device: {device_name}");
 
         self.setup_device(device, device_name).await
@@ -402,22 +341,22 @@ impl GuardianClient {
     /// spawn the background tasks, and return the event channel.
     async fn setup_device(
         &self,
-        device: BluetoothDevice,
+        device: ble::Device,
         device_name: String,
     ) -> Result<(mpsc::Receiver<GuardianEvent>, GuardianHandle)> {
-        let gatt = device.gatt();
+        let gatt = device.link();
 
         // `connect()` has no deadline of its own — it waits for the peripheral
         // to come into range for as long as that takes — so one is imposed
         // here.  Ten seconds is generous for a BLE connection that usually
         // takes under two.
-        tokio::time::timeout(Duration::from_secs(10), gatt.connect())
+        tokio::time::timeout(Duration::from_secs(10), device.connect())
             .await
             .map_err(|_| anyhow!("BLE connect() timed out after 10 s"))??;
 
         // The Guardian's characteristics span the vendor service, Device
         // Information and Battery, so discovery covers all three.
-        let chars = tokio::time::timeout(Duration::from_secs(15), gatt.get_characteristics())
+        let chars = tokio::time::timeout(Duration::from_secs(15), gatt.characteristics())
             .await
             .map_err(|_| anyhow!("service discovery timed out after 15 s"))??;
         info!("Connected and services discovered: {device_name}");
@@ -427,7 +366,7 @@ impl GuardianClient {
         // Serial Number String (`0x2A25`) is on the Web Bluetooth GATT
         // blocklist and never readable.
         let mac_address = match find_char(&chars, DEVICE_ID_CHARACTERISTIC) {
-            Ok(c) => c.read_value().await.map_err(anyhow::Error::from),
+            Ok(c) => c.read().await,
             Err(e) => Err(e),
         }
         .map(|bytes| parse_device_id(&bytes));
@@ -455,7 +394,7 @@ impl GuardianClient {
         let battery_char = find_char(&chars, BATTERY_CHARACTERISTIC).ok();
 
         // ── Subscribe to EEG/IMU notifications ───────────────────────────────
-        let mut notifications = subscribe_tagged(&eeg_char, EEG_IMU_CHARACTERISTIC).await?;
+        let mut notifications = eeg_char.notifications().await?;
 
         // ── Event channel ─────────────────────────────────────────────────────
         let (tx, rx) = mpsc::channel::<GuardianEvent>(256);
@@ -470,7 +409,7 @@ impl GuardianClient {
 
         // ── Read battery ──────────────────────────────────────────────────────
         if let Some(batt_char) = &battery_char {
-            match batt_char.read_value().await {
+            match batt_char.read().await {
                 Ok(bytes) if !bytes.is_empty() => {
                     let level = bytes[0];
                     info!("Battery: {level}%");
@@ -488,8 +427,8 @@ impl GuardianClient {
         // Fires when the BLE link drops (earbud powered off, out of range,
         // and so on) — often sooner than the notification stream closes.
         let disconnect_tx = tx.clone();
-        let device_id = device.id().to_owned();
-        let mut disconnects = device.watch_disconnect();
+        let device_id = device.id();
+        let mut disconnects = device.disconnects();
         tokio::spawn(async move {
             if disconnects.next().await.is_some() {
                 info!("Disconnect watcher: device {device_id} disconnected.");
@@ -505,7 +444,7 @@ impl GuardianClient {
                 interval.tick().await; // skip first (we already read at connect)
                 loop {
                     interval.tick().await;
-                    match batt_char.read_value().await {
+                    match batt_char.read().await {
                         Ok(bytes) if !bytes.is_empty() => {
                             let level = bytes[0];
                             debug!("Battery poll: {level}%");
@@ -533,7 +472,7 @@ impl GuardianClient {
             let mut ts_tracker = TimestampTracker::new();
             let mut notif_count: u64 = 0;
 
-            // Ends when the device disconnects (webbluetooth ≥ 0.0.4).
+            // Ends when the device disconnects.
             while let Some((uuid, data)) = notifications.next().await {
                 let data = &data[..];
                 notif_count += 1;
@@ -619,11 +558,11 @@ impl GuardianClient {
 
 /// A handle to an active Guardian connection for sending commands.
 pub struct GuardianHandle {
-    gatt: RemoteGattServer,
-    config_char: RemoteGattCharacteristic,
-    command_char: RemoteGattCharacteristic,
-    impedance_char: RemoteGattCharacteristic,
-    battery_char: Option<RemoteGattCharacteristic>,
+    gatt: Link,
+    config_char: Char,
+    command_char: Char,
+    impedance_char: Char,
+    battery_char: Option<Char>,
     /// Forwards impedance notifications while impedance streaming is on.
     /// Web Bluetooth subscribes per characteristic, so impedance gets its own
     /// stream, started and stopped with the measurement; aborting the task
@@ -642,7 +581,7 @@ impl GuardianHandle {
     pub async fn start_recording(&self) -> Result<()> {
         info!("Sending start measurement command");
         self.command_char
-            .write_value_without_response(CMD_START_MEASUREMENT)
+            .write_without_response(CMD_START_MEASUREMENT)
             .await?;
         Ok(())
     }
@@ -651,7 +590,7 @@ impl GuardianHandle {
     pub async fn stop_recording(&self) -> Result<()> {
         info!("Sending stop measurement command");
         self.command_char
-            .write_value_without_response(CMD_STOP_MEASUREMENT)
+            .write_without_response(CMD_STOP_MEASUREMENT)
             .await?;
         Ok(())
     }
@@ -665,10 +604,10 @@ impl GuardianHandle {
         {
             let mut task = self.impedance_task.lock().await;
             if task.is_none() {
-                let mut notifications = self.impedance_char.start_notifications().await?;
+                let mut notifications = self.impedance_char.notifications().await?;
                 let tx = self.tx.clone();
                 *task = Some(tokio::spawn(async move {
-                    while let Some(data) = notifications.next().await {
+                    while let Some((_, data)) = notifications.next().await {
                         if let Some(reading) = impedance_reading(&data) {
                             if tx.send(GuardianEvent::Impedance(reading)).await.is_err() {
                                 break; // channel closed
@@ -684,14 +623,12 @@ impl GuardianHandle {
         } else {
             CFG_NOTCH_50HZ
         };
-        self.config_char
-            .write_value_without_response(notch_cfg)
-            .await?;
+        self.config_char.write_without_response(notch_cfg).await?;
 
         tokio::time::sleep(Duration::from_millis(500)).await;
 
         self.command_char
-            .write_value_without_response(CMD_START_IMPEDANCE)
+            .write_without_response(CMD_START_IMPEDANCE)
             .await?;
         Ok(())
     }
@@ -700,7 +637,7 @@ impl GuardianHandle {
     pub async fn stop_impedance(&self) -> Result<()> {
         info!("Stopping impedance streaming");
         self.command_char
-            .write_value_without_response(CMD_STOP_IMPEDANCE)
+            .write_without_response(CMD_STOP_IMPEDANCE)
             .await?;
         tokio::time::sleep(Duration::from_millis(500)).await;
         if let Some(task) = self.impedance_task.lock().await.take() {
@@ -711,17 +648,13 @@ impl GuardianHandle {
 
     /// Turn the LED off (useful during long recordings).
     pub async fn led_off(&self) -> Result<()> {
-        self.config_char
-            .write_value_without_response(CFG_LED_OFF)
-            .await?;
+        self.config_char.write_without_response(CFG_LED_OFF).await?;
         Ok(())
     }
 
     /// Turn the LED on.
     pub async fn led_on(&self) -> Result<()> {
-        self.config_char
-            .write_value_without_response(CFG_LED_ON)
-            .await?;
+        self.config_char.write_without_response(CFG_LED_ON).await?;
         Ok(())
     }
 
@@ -731,7 +664,7 @@ impl GuardianHandle {
             .battery_char
             .as_ref()
             .ok_or_else(|| anyhow!("Battery characteristic not found"))?;
-        let data = batt_char.read_value().await?;
+        let data = batt_char.read().await?;
         Ok(if data.is_empty() { 0 } else { data[0] })
     }
 

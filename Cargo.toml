@@ -1,6 +1,6 @@
 [package]
 name          = "idun"
-version       = "0.0.4"
+version       = "0.0.5"
 edition       = "2021"
 # webbluetooth requires it, so this crate does too.
 rust-version  = "1.94"
@@ -54,8 +54,20 @@ required-features = ["tui"]
 #   idun = { version = "0.0.4", default-features = false }
 #   idun = { version = "0.0.4", default-features = false, features = ["local-decode"] }
 
+# wb-006 (default) — the webbluetooth version the BLE layer is built against
+# (`webbluetooth` 0.0.6). One `wb-*` feature per supported version; each selects
+# its own file under `src/ble/`. Exactly one is needed — with none, the build
+# stops and says so — and with more than one, the newest wins, since features
+# have to add up rather than conflict. To support a new version: add `wb-007`
+# and its renamed dependencies, and `src/ble/wb007.rs` behind it.
+#
+# Library consumers keep the BLE version when opting out of defaults:
+#
+#   idun = { version = "...", default-features = false, features = ["wb-006"] }
+
 [features]
-default      = ["tui", "local-decode"]
+default      = ["tui", "local-decode", "wb-006"]
+wb-006       = ["dep:webbluetooth"]
 tui          = ["dep:ratatui", "dep:crossterm"]
 local-decode = []
 simulate     = []
@@ -70,9 +82,12 @@ simulate     = []
 # consumer pinned to a different 0.0.x than this crate resolves to *two*
 # copies of the crate — and `Bluetooth::shared()` memoises into a `OnceLock`,
 # so two copies means two BLE sessions and devices that will not connect.
-webbluetooth      = { version = "0.0.4", features = ["uuid"] }
+# Optional only so that a `wb-*` feature can choose it; see [features]. A
+# later version is added alongside under its own name, e.g.
+#   webbluetooth_007 = { package = "webbluetooth", version = "0.0.7", features = ["uuid"], optional = true }
+webbluetooth      = { version = "0.0.6", features = ["uuid"], optional = true }
 tokio             = { version = "1", features = ["full"] }
-tokio-tungstenite = { version = "0.24", features = ["native-tls"] }
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 uuid              = { version = "1", features = ["v4"] }
 futures           = "0.3"
 log               = "0.4"
@@ -81,9 +96,8 @@ serde             = { version = "1", features = ["derive"] }
 serde_json        = "1"
 anyhow            = "1"
 base64            = "0.22"
-reqwest           = { version = "0.12", features = ["json", "native-tls"], optional = true }
+reqwest           = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "charset", "http2"], optional = true }
 url               = { version = "2", optional = true }
-chrono            = { version = "0.4", features = ["serde"], optional = true }
 
 # ── Optional TUI dependencies (feature = "tui") ───────────────────────────────
 
